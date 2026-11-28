@@ -37,7 +37,7 @@ Active only in **native floating workspaces**. Uses your existing titlebars and 
 omarchy plugin add https://github.com/hudrucan/omarchy-gridnet --enable
 ```
 
-**Tested on Omarchy 4.5 rc3 · Hyprland 0.56.2.** Requires Python 3, `pkg-config`,
+**Tested on Omarchy 4.6 rc1 · Hyprland 0.57.2.** Requires Python 3, `pkg-config`,
 `g++` with C++26 support, and matching Hyprland development headers
 (`pkg-config hyprland` must succeed). The native module builds on first use.
 

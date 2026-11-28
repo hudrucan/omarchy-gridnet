@@ -7,8 +7,11 @@
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
-#include <hyprland/src/managers/KeybindManager.hpp>
+#include <hyprland/src/keybinds/Manager.hpp>
+#include <hyprland/src/keybinds/Resolver.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/Context.hpp>
+#include <hyprland/src/layout/target/WindowTarget.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <linux/input-event-codes.h>
 #include <wayland-server-core.h>
@@ -58,8 +61,8 @@ struct Drag {
 class Snap {
   public:
     std::vector<CHyprSignalListener> listeners;
-    SP<SHyprCtlCommand> command;
-    std::vector<SP<SKeybind>> bindings;
+    SP<IPC::Socket1::SCommand> command;
+    std::vector<Keybinds::PBind> bindings;
     wl_event_source* idle = nullptr;
     std::optional<Drag> drag, drop;
     std::vector<Saved> saved;
@@ -78,27 +81,40 @@ class Snap {
     }
 
     void removeBindings() {
-        if (g_pKeybindManager)
-            std::erase_if(g_pKeybindManager->m_keybinds, [&](const auto& binding) {
-                return std::find(bindings.begin(), bindings.end(), binding) != bindings.end();
-            });
+        if (const auto& manager = Keybinds::mgr(); manager)
+            for (const auto& binding : bindings)
+                manager->removeBind(binding);
         bindings.clear();
     }
 
     void installBindings() {
         removeBindings();
-        const auto modifiers = g_pKeybindManager->stringToModMask("CTRL ALT SHIFT");
+        const auto& manager = Keybinds::mgr();
+        if (!manager) return;
+        const auto modifiers = Keybinds::modMaskFromString("CTRL ALT SHIFT");
         for (const auto& [key, zone] : {
             std::pair{"LEFT", "left"}, {"RIGHT", "right"}, {"UP", "top"}, {"DOWN", "bottom"},
             {"U", "top-left"}, {"I", "top-right"}, {"J", "bottom-left"}, {"K", "bottom-right"}, {"RETURN", "full"}
         }) {
-            if (g_pKeybindManager->findConflictingKeybind(xkb_keysym_from_name(key, XKB_KEYSYM_CASE_INSENSITIVE), modifiers))
+            if (manager->findConflictingBind(xkb_keysym_from_name(key, XKB_KEYSYM_CASE_INSENSITIVE), modifiers))
                 continue;
-            bindings.push_back(g_pKeybindManager->addKeybind(SKeybind{
-                .key = key, .modmask = modifiers, .handler = "omasnap:snap", .arg = zone,
-                .description = std::string("Gridnet: ") + zone, .hasDescription = true,
-                .displayKey = std::string("CTRL + ALT + SHIFT + ") + key,
-            }));
+            const std::string zoneName = zone;
+            auto bind = Keybinds::CBind::make(
+                {"CTRL", "ALT", "SHIFT", key}, 0,
+                [this, zoneName]() -> Keybinds::SBindResult {
+                    const auto w = Desktop::focusState()->window();
+                    if (!eligible(w ? w->windowTarget() : nullptr)) return {.passEvent = true, .success = true, .error = ""};
+                    const auto result = request("omasnap snap " + zoneName);
+                    return {.passEvent = false, .success = result == "ok", .error = result == "ok" ? "" : result};
+                },
+                Keybinds::SExtraBindArgs{.devices = {}, .metadata = {
+                    .displayKey = std::string("CTRL + ALT + SHIFT + ") + key,
+                    .description = std::string("Gridnet: ") + zone,
+                    .handler = "omasnap:snap", .argument = zone,
+                    .submap = "", .submapReset = "",
+                }});
+            if (!bind) continue;
+            bindings.push_back(manager->addBind(std::move(*bind)));
         }
     }
 
@@ -276,17 +292,17 @@ class Snap {
         show(t, mon, zone);
     }
 
-    void render(eRenderStage stage) {
-        if (stage != RENDER_LAST_MOMENT || g_pSessionLockManager->isSessionLocked()) return;
+    void render(const Event::SRenderStageEvent& event) {
+        if (event.stage != RENDER_LAST_MOMENT || !event.context || g_pSessionLockManager->isSessionLocked()) return;
         const auto mon = previewMonitor.lock();
-        if (!mon || g_pHyprRenderer->m_renderData.pMonitor.lock() != mon) return;
+        if (!mon || event.monitor != mon) return;
         auto box = previewBox;
         box.translate(-mon->m_position).scale(mon->m_scale).round();
         CRectPassElement::SRectData data{};
         data.box = box;
         data.color = accent;
         data.round = int(8 * mon->m_scale);
-        g_pHyprRenderer->m_renderPass.add(makeUnique<CRectPassElement>(data));
+        event.context->get().m_pass.add(makeUnique<CRectPassElement>(data));
     }
 
     std::string request(const std::string& input) {
@@ -314,7 +330,7 @@ class Snap {
             return "ok";
         }
         const auto w = Desktop::focusState()->window();
-        const auto t = w ? w->m_target : nullptr;
+        const auto t = w ? w->windowTarget() : nullptr;
         if (!eligible(t)) return "error: focus a window on a floating workspace first";
         if (g_layoutManager->dragController()->target()) return "error: a drag is in progress";
         if (action == "restore") {
@@ -346,12 +362,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
         throw std::runtime_error("Gridnet: installed headers do not match the running Hyprland; rebuild after logging in again");
     instance = std::make_unique<Snap>();
-    if (!HyprlandAPI::addDispatcherV2(handle, "omasnap:snap", [](std::string zone) -> SDispatchResult {
+    // Hyprland 0.57 binds are callbacks; the named dispatcher is optional and
+    // may be refused when the compositor has no legacy dispatcher registry.
+    HyprlandAPI::addDispatcherV2(handle, "omasnap:snap", [](std::string zone) -> SDispatchResult {
         const auto w = Desktop::focusState()->window();
-        if (!instance->eligible(w ? w->m_target : nullptr)) return {.passEvent = true, .success = true, .error = ""};
+        if (!instance->eligible(w ? w->windowTarget() : nullptr)) return {.passEvent = true, .success = true, .error = ""};
         const auto result = instance->request("omasnap snap " + zone);
         return {.success = result == "ok", .error = result == "ok" ? "" : result};
-    })) throw std::runtime_error("Gridnet: could not register snap dispatcher");
+    });
     auto& events = Event::bus()->m_events;
     instance->listeners.push_back(events.config.reloaded.listen([] { instance->installBindings(); }));
     instance->listeners.push_back(events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo&) { instance->motion(); }));
@@ -363,13 +381,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     }));
     instance->listeners.push_back(events.window.close.listen([](PHLWINDOW w) {
-        instance->forget(w->m_target);
-        if (instance->drag && instance->drag->target.lock() == w->m_target) { instance->drag.reset(); instance->hide(); }
+        instance->forget(w->windowTarget());
+        if (instance->drag && instance->drag->target.lock() == w->windowTarget()) { instance->drag.reset(); instance->hide(); }
     }));
-    instance->listeners.push_back(events.render.stage.listen([](eRenderStage stage) { instance->render(stage); }));
-    instance->command = HyprlandAPI::registerHyprCtlCommand(handle, SHyprCtlCommand{
-        .name = "omasnap", .exact = false,
-        .fn = [](eHyprCtlOutputFormat, std::string request) { return instance->request(request); }});
+    instance->listeners.push_back(events.render.stage.listen([](Event::SRenderStageEvent e) { instance->render(e); }));
+    instance->command = HyprlandAPI::registerHyprCtlCommand(handle, IPC::Socket1::SCommand{
+        .name = "omasnap", .match = IPC::Socket1::COMMAND_MATCH_PREFIX,
+        .handler = [](const IPC::Socket1::SRequest& request) -> IPC::Socket1::SResponse { return instance->request(request.command); }});
     if (!instance->command) throw std::runtime_error("Gridnet: could not register IPC command");
     instance->installBindings();
     return {"omasnap-window-snap", "Omarchy Gridnet: window snapping for floating workspaces", "hudrucan", "1.0.1"};
