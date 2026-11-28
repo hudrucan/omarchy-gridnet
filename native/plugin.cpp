@@ -390,7 +390,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         .handler = [](const IPC::Socket1::SRequest& request) -> IPC::Socket1::SResponse { return instance->request(request.command); }});
     if (!instance->command) throw std::runtime_error("Gridnet: could not register IPC command");
     instance->installBindings();
-    return {"omasnap-window-snap", "Omarchy Gridnet: window snapping for floating workspaces", "hudrucan", "1.0.1"};
+    return {"omasnap-window-snap", "Omarchy Gridnet: window snapping for floating workspaces", "hudrucan", "1.0.2"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() { instance.reset(); }
